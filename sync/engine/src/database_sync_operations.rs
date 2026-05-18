@@ -67,6 +67,32 @@ const TURSO_INTERNAL_PREFIX: &str = "__turso_internal_";
 const TURSO_CDC_TABLE_NAME: &str = "turso_cdc";
 const TURSO_CDC_VERSION_TABLE_NAME: &str = "turso_cdc_version";
 
+/// Core-owned portable MVCC logical transaction envelope carried in LML3
+/// extension records. The sync engine converts this into its local
+/// `LogicalTxnData` scratch representation before replay.
+#[derive(prost::Message, Clone, PartialEq, Eq)]
+struct PortableLogicalTxn {
+    #[prost(uint64, tag = "1")]
+    end_offset: u64,
+    #[prost(uint64, tag = "2")]
+    commit_ts: u64,
+    #[prost(message, repeated, tag = "3")]
+    ops: Vec<LogicalOp>,
+    #[prost(string, tag = "4")]
+    origin_client_id: String,
+}
+
+impl From<PortableLogicalTxn> for LogicalTxnData {
+    fn from(value: PortableLogicalTxn) -> Self {
+        Self {
+            end_offset: value.end_offset,
+            commit_ts: value.commit_ts,
+            ops: value.ops,
+            origin_client_id: value.origin_client_id,
+        }
+    }
+}
+
 /// Decodes and validates the stream-kind enum in a pull-updates response.
 fn pull_updates_stream_kind(header: &PullUpdatesRespProtoBody) -> Result<PullUpdatesStreamKind> {
     PullUpdatesStreamKind::try_from(header.stream_kind).map_err(|_| {
@@ -1003,6 +1029,37 @@ fn decode_mvcc_log_crc_seed(seed: &[u8]) -> Result<u32> {
     ))
 }
 
+async fn append_portable_logical_payload_to_txns_file<Ctx>(
+    coro: &Coro<Ctx>,
+    txns_file: &Arc<dyn turso_core::File>,
+    txns_offset: &mut u64,
+    portable_payload: &[u8],
+) -> Result<(usize, usize)> {
+    let mut payload_bytes = BytesMut::from(portable_payload);
+    let mut txns = 0usize;
+    let mut ops = 0usize;
+    while let Some(portable_txn) =
+        take_proto_message_from_bytes::<PortableLogicalTxn>(&mut payload_bytes)?
+    {
+        ops += portable_txn.ops.len();
+        txns += 1;
+        let txn = LogicalTxnData::from(portable_txn);
+        append_file_bytes(
+            coro,
+            txns_file,
+            txns_offset,
+            &txn.encode_length_delimited_to_vec(),
+        )
+        .await?;
+    }
+    if !payload_bytes.is_empty() {
+        return Err(Error::DatabaseSyncEngineError(
+            "MVCC logical-log portable payload has trailing partial protobuf message".to_string(),
+        ));
+    }
+    Ok((txns, ops))
+}
+
 async fn decode_raw_mvcc_logical_log_to_file<Ctx>(
     coro: &Coro<Ctx>,
     txns_file: &Arc<dyn turso_core::File>,
@@ -1184,36 +1241,31 @@ async fn decode_raw_mvcc_logical_log_to_file<Ctx>(
                 running_crc = Some(stored_crc);
             }
 
-            if extension_size > 0 {
-                let extension_block = &range_body[extension_start..trailer_start];
-                let portable_payload = find_mvcc_extension_payload(
-                    extension_block,
-                    extension_record_count,
-                    MVCC_EXTENSION_TYPE_PORTABLE_CHANGES,
-                )?;
-                if portable_payload.is_empty() {
-                    pos = frame_end;
-                    continue;
-                }
-                let mut payload_bytes = BytesMut::from(portable_payload.as_slice());
-                let mut frame_txns = 0usize;
-                let mut frame_ops = 0usize;
-                while let Some(txn) =
-                    take_proto_message_from_bytes::<LogicalTxnData>(&mut payload_bytes)?
-                {
-                    frame_ops += txn.ops.len();
-                    frame_txns += 1;
-                }
-                if !payload_bytes.is_empty() {
-                    return Err(Error::DatabaseSyncEngineError(
-                        "MVCC logical-log portable payload has trailing partial protobuf message"
-                            .to_string(),
-                    ));
-                }
-                txns += frame_txns;
-                ops += frame_ops;
-                append_file_bytes(coro, txns_file, &mut txns_offset, &portable_payload).await?;
+            if extension_size == 0 {
+                return Err(Error::DatabaseSyncEngineError(format!(
+                    "MVCC logical-log frame at range offset {frame_start} has no portable logical-change extension"
+                )));
             }
+            let extension_block = &range_body[extension_start..trailer_start];
+            let portable_payload = find_mvcc_extension_payload(
+                extension_block,
+                extension_record_count,
+                MVCC_EXTENSION_TYPE_PORTABLE_CHANGES,
+            )?;
+            if portable_payload.is_empty() {
+                return Err(Error::DatabaseSyncEngineError(format!(
+                    "MVCC logical-log frame at range offset {frame_start} has an empty portable logical-change extension"
+                )));
+            }
+            let (frame_txns, frame_ops) = append_portable_logical_payload_to_txns_file(
+                coro,
+                txns_file,
+                &mut txns_offset,
+                &portable_payload,
+            )
+            .await?;
+            txns += frame_txns;
+            ops += frame_ops;
             pos = frame_end;
         }
         previous_range_boundary = Some((range.generation, range.end_offset));
@@ -3603,12 +3655,12 @@ mod tests {
             apply_logical_transactions, for_each_proto_message_in_file,
             logical_txn_acknowledges_client, logical_txn_to_tape_operations, pull_updates_v1,
             read_last_change_id, resolve_logical_push_floor_change_id, update_last_change_id,
-            wait_proto_message, PullUpdatesV1Result, SyncEngineIoStats, SyncOperationCtx,
-            MVCC_EXTENSION_RECORD_HEADER_SIZE, MVCC_EXTENSION_TYPE_PORTABLE_CHANGES,
-            MVCC_LOG_HEADER_CRC_START, MVCC_LOG_HEADER_SIZE, MVCC_LOG_MAGIC, MVCC_LOG_VERSION,
-            MVCC_TX_END_MAGIC, MVCC_TX_EXT_FRAME_MAGIC, MVCC_TX_EXT_HEADER_SIZE,
-            MVCC_TX_FLAG_HAS_EXTENSION_BLOCK, MVCC_TX_TRAILER_SIZE, TURSO_SYNC_CREATE_TABLE,
-            TURSO_SYNC_TABLE_NAME,
+            wait_proto_message, PortableLogicalTxn, PullUpdatesV1Result, SyncEngineIoStats,
+            SyncOperationCtx, MVCC_EXTENSION_RECORD_HEADER_SIZE,
+            MVCC_EXTENSION_TYPE_PORTABLE_CHANGES, MVCC_LOG_HEADER_CRC_START, MVCC_LOG_HEADER_SIZE,
+            MVCC_LOG_MAGIC, MVCC_LOG_VERSION, MVCC_TX_END_MAGIC, MVCC_TX_EXT_FRAME_MAGIC,
+            MVCC_TX_EXT_HEADER_SIZE, MVCC_TX_FLAG_HAS_EXTENSION_BLOCK, MVCC_TX_FRAME_MAGIC,
+            MVCC_TX_TRAILER_SIZE, TURSO_SYNC_CREATE_TABLE, TURSO_SYNC_TABLE_NAME,
         },
         database_tape::run_stmt_once,
         database_tape::{DatabaseReplaySessionOpts, DatabaseTape},
@@ -4197,6 +4249,20 @@ mod tests {
         (frame, crc)
     }
 
+    fn raw_mvcc_recovery_only_frame_with_crc(commit_ts: u64, previous_crc: u32) -> (Vec<u8>, u32) {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&MVCC_TX_FRAME_MAGIC.to_le_bytes());
+        frame.extend_from_slice(&0u64.to_le_bytes());
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.extend_from_slice(&commit_ts.to_le_bytes());
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.extend_from_slice(&MVCC_TX_END_MAGIC.to_le_bytes());
+        let trailer_start = frame.len() - MVCC_TX_TRAILER_SIZE;
+        let crc = crc32c::crc32c_append(previous_crc, &frame[..trailer_start]);
+        frame[trailer_start..trailer_start + 4].copy_from_slice(&crc.to_le_bytes());
+        (frame, crc)
+    }
+
     fn decode_raw_mvcc_log_for_test(
         header: PullUpdatesRespProtoBody,
         body: Vec<u8>,
@@ -4358,6 +4424,101 @@ mod tests {
         assert!(
             err.to_string().contains("missing CRC seed"),
             "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn raw_mvcc_log_decoder_rejects_recovery_only_frame() {
+        let crc_seed = crc32c::crc32c(&1234u64.to_le_bytes());
+        let (raw_frame, _) = raw_mvcc_recovery_only_frame_with_crc(77, crc_seed);
+        let range_start = MVCC_LOG_HEADER_SIZE as u64;
+        let range_end = range_start + raw_frame.len() as u64;
+        let header = PullUpdatesRespProtoBody {
+            server_revision: format!("g1:o{range_end}"),
+            db_size: 0,
+            raw_encoding: None,
+            zstd_encoding: None,
+            stream_kind: PullUpdatesStreamKind::MvccLogicalLog as i32,
+            apply_mode: PullUpdatesApplyMode::Incremental as i32,
+            mvcc_log: Some(server_proto::MvccLogicalLogMetadataProto {
+                format: "lml3".to_string(),
+                checkpoint_transition: false,
+                ranges: vec![server_proto::MvccLogicalLogRangeProto {
+                    generation: 1,
+                    start_offset: range_start,
+                    end_offset: range_end,
+                    starts_with_header: false,
+                    crc_seed: Some(crc_seed.to_le_bytes().to_vec()),
+                }],
+            }),
+        };
+
+        let err = decode_raw_mvcc_log_for_test(header, raw_frame).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("has no portable logical-change extension"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn raw_mvcc_log_decoder_reencodes_portable_payload_to_scratch_format() {
+        let txn = LogicalTxnData {
+            end_offset: 104,
+            commit_ts: 77,
+            origin_client_id: String::new(),
+            ops: vec![schema_op(
+                LogicalSchemaAction::Create,
+                LogicalSchemaKind::Table,
+                "t",
+                Some("CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT)"),
+            )],
+        };
+        let portable_txn = PortableLogicalTxn {
+            end_offset: txn.end_offset,
+            commit_ts: txn.commit_ts,
+            ops: txn.ops.clone(),
+            origin_client_id: txn.origin_client_id.clone(),
+        };
+        let mut portable_body = portable_txn.encode_to_vec();
+        // Unknown portable field. The raw decoder should accept it but not copy it
+        // into the replay scratch file.
+        portable_body.extend_from_slice(&[0xf8, 0x3e, 0x01]);
+        let mut portable_payload = Vec::new();
+        let mut len = portable_body.len() as u64;
+        while len >= 0x80 {
+            portable_payload.push((len as u8) | 0x80);
+            len >>= 7;
+        }
+        portable_payload.push(len as u8);
+        portable_payload.extend_from_slice(&portable_body);
+        let crc_seed = crc32c::crc32c(&1234u64.to_le_bytes());
+        let (raw_frame, _) = raw_mvcc_log_frame_with_crc(77, &portable_payload, crc_seed);
+        let range_start = MVCC_LOG_HEADER_SIZE as u64;
+        let range_end = range_start + raw_frame.len() as u64;
+        let header = PullUpdatesRespProtoBody {
+            server_revision: format!("g1:o{range_end}"),
+            db_size: 0,
+            raw_encoding: None,
+            zstd_encoding: None,
+            stream_kind: PullUpdatesStreamKind::MvccLogicalLog as i32,
+            apply_mode: PullUpdatesApplyMode::Incremental as i32,
+            mvcc_log: Some(server_proto::MvccLogicalLogMetadataProto {
+                format: "lml3".to_string(),
+                checkpoint_transition: false,
+                ranges: vec![server_proto::MvccLogicalLogRangeProto {
+                    generation: 1,
+                    start_offset: range_start,
+                    end_offset: range_end,
+                    starts_with_header: false,
+                    crc_seed: Some(crc_seed.to_le_bytes().to_vec()),
+                }],
+            }),
+        };
+
+        assert_eq!(
+            decode_raw_mvcc_log_for_test(header, raw_frame).unwrap(),
+            vec![txn]
         );
     }
 

@@ -1756,6 +1756,7 @@ impl Connection {
                 self.set_tx_state(TransactionState::None);
             }
         }
+        self.clear_mvcc_log_meta();
 
         let is_memory_db = is_memory_like(&self.db.path);
         let should_checkpoint_on_close = pager
@@ -1834,6 +1835,18 @@ impl Connection {
         #[cfg(not(feature = "conn_raw_api"))]
         {
             let _ = (key, value);
+        }
+    }
+
+    #[cfg(feature = "conn_raw_api")]
+    pub(crate) fn take_mvcc_log_meta(&self) -> HashMap<String, String> {
+        std::mem::take(&mut *self.mvcc_log_metadata.write())
+    }
+
+    pub(crate) fn clear_mvcc_log_meta(&self) {
+        #[cfg(feature = "conn_raw_api")]
+        {
+            self.mvcc_log_metadata.write().clear();
         }
     }
 

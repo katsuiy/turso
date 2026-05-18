@@ -193,9 +193,6 @@ struct ReplaceBaseApplyGuard<IO: SyncEngineIo> {
     complete: bool,
 }
 
-const REPLACE_BASE_LOCAL_REPLAY_FAILURE_AFTER_ENV: &str =
-    "TURSO_SYNC_DEBUG_INJECT_REPLACE_BASE_LOCAL_REPLAY_FAILURE_AFTER";
-
 #[cfg(test)]
 thread_local! {
     static REPLACE_BASE_LOCAL_REPLAY_FAILURE_AFTER: std::cell::Cell<usize> =
@@ -203,18 +200,9 @@ thread_local! {
 }
 
 /// Reads the test/debug fault-injection point for replace-base local replay.
+#[cfg(test)]
 fn replace_base_local_replay_failure_after() -> usize {
-    #[cfg(test)]
-    {
-        let injected = REPLACE_BASE_LOCAL_REPLAY_FAILURE_AFTER.with(|value| value.get());
-        if injected != usize::MAX {
-            return injected;
-        }
-    }
-    std::env::var(REPLACE_BASE_LOCAL_REPLAY_FAILURE_AFTER_ENV)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(usize::MAX)
+    REPLACE_BASE_LOCAL_REPLAY_FAILURE_AFTER.with(|value| value.get())
 }
 
 /// Injects a deterministic failure after a selected local replay operation.
@@ -226,10 +214,13 @@ fn maybe_inject_replace_base_local_replay_failure(
     replace_base_pages: bool,
     replay_index: usize,
 ) -> Result<()> {
-    if replace_base_pages && replay_index == replace_base_local_replay_failure_after() {
-        return Err(Error::DatabaseSyncEngineError(format!(
-            "injected replace-base local replay failure at change {replay_index}"
-        )));
+    #[cfg(test)]
+    {
+        if replace_base_pages && replay_index == replace_base_local_replay_failure_after() {
+            return Err(Error::DatabaseSyncEngineError(format!(
+                "injected replace-base local replay failure at change {replay_index}"
+            )));
+        }
     }
     let _ = (replace_base_pages, replay_index);
     Ok(())
